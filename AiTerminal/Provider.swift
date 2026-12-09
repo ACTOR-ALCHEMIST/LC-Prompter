@@ -46,6 +46,11 @@ struct ProviderPreferences: Codable, Equatable {
     }
     var model: String
     var key: String
+    private var shortcuts: ShortcutPreferences?
+    var keyBindings: ShortcutPreferences {
+        get { shortcuts ?? ShortcutPreferences() }
+        set { shortcuts = newValue }
+    }
     // v1.0 files lack this field. A later explicit choice of the old model must persist.
     private var preferencesVersion: Int? = 2
 
@@ -86,7 +91,11 @@ struct ProviderPreferences: Codable, Equatable {
         guard key.rangeOfCharacter(from: invalid) == nil else {
             throw PromptError("API Key 中含有空格或换行，请检查后再保存。")
         }
-        let settings = Self(address: address.trimmingCharacters(in: .whitespacesAndNewlines), model: provider.model, key: key)
+        var settings = self
+        settings.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.model = provider.model
+        settings.key = key
+        settings.preferencesVersion = 2
         let directory = file.deletingLastPathComponent()
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

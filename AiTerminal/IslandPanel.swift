@@ -6,8 +6,9 @@ import ScreenCaptureKit
 import SwiftUI
 
 @MainActor
-final class IslandController: NSObject, NSApplicationDelegate {
-    private let popover = NSPopover()
+final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+    private let recorder = ShortcutRecorder()
+    private var preferencesWindow: NSWindow?
     private var overlay: AnswerPanel?
     private let client: VisionClient
     private let capture: (CGDirectDisplayID) async throws -> Data
@@ -28,12 +29,17 @@ final class IslandController: NSObject, NSApplicationDelegate {
         let image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "LC Prompter")
         image?.isTemplate = true
         item.button?.image = image
-        item.button?.toolTip = "LC Prompter · 按住 Fn 或 ⌃⇧⌘，按 1 解新题，按 0 显示/隐藏答案"
-        item.button?.target = self
-        item.button?.action = #selector(toggleSettings)
-        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        item.button?.toolTip = "LC Prompter"
+        let menu = NSMenu()
+        menu.addItem(withTitle: "截屏解题", action: #selector(solve), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "显示/隐藏答案", action: #selector(toggleAnswer), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Preferences…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 LC Prompter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        item.menu = menu
         statusItem = item
-        popover.behavior = .transient
+        installEditingMenu()
 
         let shortcuts = GlobalHotKeys { [weak self] action in
             switch action {
@@ -41,47 +47,101 @@ final class IslandController: NSObject, NSApplicationDelegate {
             case .toggleAnswer: self?.toggleAnswer()
             }
         }
+        shortcuts.intercept = { [weak recorder] chord in recorder?.accept(chord) ?? false }
         self.shortcuts = shortcuts
-        shortcutIssue = shortcuts.register()
         do { settings = try ProviderPreferences.load() }
         catch { settingsError = "无法读取本地设置，请重新填写并保存。" }
-        if settings.key.isEmpty || shortcutIssue != nil { showSettings() }
+        do { shortcutIssue = try shortcuts.apply(settings.keyBindings, allowPartial: true) }
+        catch { shortcutIssue = error.localizedDescription }
+        if shortcutIssue != nil { item.button?.toolTip = "部分快捷键不可用，请在 Preferences 中调整。" }
+    }
+
+    private func installEditingMenu() {
+        // A programmatic menu-bar app needs an Edit menu for shortcuts in text fields.
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu(title: "LC Prompter")
+        main.addItem(appItem)
+        let edit = NSMenu(title: "编辑")
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        main.addItem(editItem)
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        NSApp.mainMenu = main
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(solve): request == nil
+        case #selector(toggleAnswer): overlay != nil
+        default: true
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showSettings()
-        return true
+        if let window = preferencesWindow, window.isVisible { window.makeKeyAndOrderFront(nil) }
+        else { statusItem?.button?.performClick(nil) }
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recorder.stop()
         request?.cancel()
         shortcuts?.unregister()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    @objc private func toggleSettings() {
-        if popover.isShown { popover.close() } else { showSettings() }
-    }
-
-    private func showSettings() {
-        guard !popover.isShown, let button = statusItem?.button else { return }
-        let view = ProviderSettingsView(draft: settings, stored: settings, loadError: settingsError,
-                                       shortcutIssue: shortcutIssue, saved: { [weak self] value in
-            self?.settings = value
-            self?.settingsError = nil
-            if !value.key.isEmpty { self?.popover.close() }
-        }, solve: { [weak self] in self?.solve() }, canToggleAnswer: overlay != nil,
-           toggleAnswer: { [weak self] in self?.toggleAnswer() })
-        let hosting = NSHostingController(rootView: view)
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
+    @objc private func showSettings() {
         NSApp.activate()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        hosting.view.window?.makeKey()
+        if let window = preferencesWindow, window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let window = preferencesWindow ?? NSWindow(contentRect: .zero, styleMask: [.titled, .closable],
+                                                  backing: .buffered, defer: false)
+        window.delegate = self
+        window.title = "LC Prompter — Preferences"
+        window.isReleasedWhenClosed = false
+        let initialIssue = [settingsError, shortcutIssue].compactMap { $0 }.joined(separator: "\n")
+        let view = ProviderSettingsView(draft: settings, recorder: recorder, message: initialIssue.isEmpty ? nil : initialIssue,
+                                       saveShortcuts: { [weak self] value in try self?.saveShortcuts(value) },
+                                       save: { [weak self] draft in try self?.saveSettings(draft) },
+                                       cancel: { [weak window] in window?.close() })
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = [.preferredContentSize, .minSize]
+        window.contentViewController = hosting
+        window.setContentSize(hosting.view.fittingSize)
+        if preferencesWindow == nil { window.center() }
+        preferencesWindow = window
+        window.makeKeyAndOrderFront(nil)
     }
 
-    private func solve() {
+    func windowDidResignKey(_ notification: Notification) { recorder.stop() }
+    func windowWillClose(_ notification: Notification) { recorder.stop() }
+
+    private func saveShortcuts(_ value: ShortcutPreferences) throws -> String? {
+        guard let shortcuts else { throw PromptError("无法启用全局快捷键。") }
+        if let settingsError { throw PromptError(settingsError) }
+        var next = settings
+        next.keyBindings = value
+        shortcutIssue = try shortcuts.apply(value) { settings = try next.save() }
+        statusItem?.button?.toolTip = shortcutIssue ?? "LC Prompter"
+        return shortcutIssue
+    }
+
+    private func saveSettings(_ draft: ProviderPreferences) throws {
+        var next = draft
+        next.keyBindings = settings.keyBindings
+        settings = try next.save()
+        settingsError = nil
+        preferencesWindow?.close()
+    }
+
+    @objc private func solve() {
         guard request == nil else { return }
         let configuration = settings
         let pointer = NSEvent.mouseLocation
@@ -90,10 +150,9 @@ final class IslandController: NSObject, NSApplicationDelegate {
         let panel = overlay ?? AnswerPanel()
         overlay = panel
         let missingKey = configuration.key.isEmpty
-        panel.update(missingKey ? .error("请在设置中填写 API Key 并保存。") : .loading, on: screen)
+        panel.update(missingKey ? .error("请点菜单栏图标 → Preferences…，填写 API Key 并保存。") : .loading, on: screen)
         panel.setShown(true)
-        guard !missingKey else { showSettings(); return }
-        popover.close()
+        guard !missingKey else { return }
         request = Task {
             defer { if !Task.isCancelled { request = nil } }
             do {
@@ -111,9 +170,8 @@ final class IslandController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func toggleAnswer() {
+    @objc private func toggleAnswer() {
         guard let overlay else { return }
-        popover.close()
         overlay.setShown(!overlay.isVisible)
     }
 }

@@ -3,90 +3,109 @@ import Carbon
 
 @MainActor
 final class GlobalHotKeys {
-    enum Action {
-        case solve, toggleAnswer
+    enum Action { case solve, toggleAnswer }
 
-        var keyCode: UInt32 { UInt32(self == .solve ? kVK_ANSI_1 : kVK_ANSI_0) }
-    }
-
-    enum Shortcut: UInt32, CaseIterable {
-        case fnSolve = 1, fnToggle, universalSolve, universalToggle
-
-        var action: Action {
-            switch self {
-            case .fnSolve, .universalSolve: .solve
-            case .fnToggle, .universalToggle: .toggleAnswer
-            }
-        }
-
-        private var usesFn: Bool { self == .fnSolve || self == .fnToggle }
-        var modifiers: UInt32 {
-            usesFn ? UInt32(kEventKeyModifierFnMask) : UInt32(controlKey | shiftKey | cmdKey)
-        }
-        var title: String {
-            let prefix = usesFn ? "Fn" : "⌃⇧⌘"
-            return "\(prefix) + \(action == .solve ? "1" : "0")"
-        }
+    private struct Binding {
+        let ref: EventHotKeyRef
+        let action: Action
+        let chord: KeyChord
     }
 
     private static let signature: OSType = 0x4C435052 // LCPR
     private var handler: EventHandlerRef?
-    private var hotKeys: [EventHotKeyRef] = []
-    private var held: Set<Shortcut> = []
+    private var active: [UInt32: Binding] = [:]
+    private var unavailableIDs: Set<UInt32> = []
+    private var held: Set<UInt32> = []
+    var intercept: ((KeyChord) -> Bool)?
     private let perform: (Action) -> Void
 
     init(perform: @escaping (Action) -> Void) { self.perform = perform }
 
-    func register() -> String? {
+    private func installHandler() throws {
+        guard handler == nil else { return }
         let eventTypes = [kEventHotKeyPressed, kEventHotKeyReleased].map {
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
         }
-        let installed = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
+        let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
             guard let event, let context else { return OSStatus(eventNotHandledErr) }
             return MainActor.assumeIsolated {
                 Unmanaged<GlobalHotKeys>.fromOpaque(context).takeUnretainedValue().handle(event)
             }
         }, eventTypes.count, eventTypes, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        guard installed == noErr else { return "无法启用全局快捷键，可使用下方按钮。" }
+        guard status == noErr else { throw PromptError("无法启用全局快捷键，请使用菜单栏操作。") }
+    }
 
+    /// Keep the previous shortcuts live until both registration and persistence succeed.
+    func apply(_ preferences: ShortcutPreferences, allowPartial: Bool = false,
+               persist: () throws -> Void = {}) throws -> String? {
+        try installHandler()
         var systemKeys: Unmanaged<CFArray>?
         CopySymbolicHotKeys(&systemKeys)
-        let entries = systemKeys?.takeRetainedValue() as? [[String: Any]] ?? []
+        let system = systemKeys?.takeRetainedValue() as? [[String: Any]] ?? []
+        var next: [UInt32: Binding] = [:]
+        var requested: Set<UInt32> = []
         var unavailable: [String] = []
-        for shortcut in Shortcut.allCases {
-            let taken = entries.contains {
-                $0[kHISymbolicHotKeyEnabled as String] as? Bool == true
-                    && $0[kHISymbolicHotKeyCode as String] as? UInt32 == shortcut.action.keyCode
-                    && $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == shortcut.modifiers
+        var stillUnavailable: Set<UInt32> = []
+        do {
+            for group in [preferences.primary, preferences.alternate] {
+                for (choice, action) in [(group.solve, Action.solve), (group.toggle, .toggleAnswer)] {
+                    guard let chord = choice else { continue }
+                    guard chord.isUsable else { throw PromptError("请重新选择有效的快捷键。") }
+                    let id = chord.id
+                    let title = chord.title
+                    guard requested.insert(id).inserted else { throw PromptError("\(title) 重复，请选择不同的快捷键。") }
+                    if let existing = active[id] {
+                        next[id] = Binding(ref: existing.ref, action: action, chord: chord)
+                        continue
+                    }
+                    let taken = system.contains {
+                        $0[kHISymbolicHotKeyEnabled as String] as? Bool == true
+                            && $0[kHISymbolicHotKeyCode as String] as? UInt32 == chord.code
+                            && $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == chord.modifiers
+                    }
+                    var ref: EventHotKeyRef?
+                    let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
+                    if !taken, RegisterEventHotKey(chord.code, chord.modifiers, hotKeyID, GetApplicationEventTarget(),
+                                                   OptionBits(kEventHotKeyExclusive), &ref) == noErr, let ref {
+                        next[id] = Binding(ref: ref, action: action, chord: chord)
+                    } else {
+                        if !allowPartial && !unavailableIDs.contains(id) {
+                            throw PromptError("\(title) 已被占用或不可用，请选择其他组合。")
+                        }
+                        unavailable.append(title)
+                        stillUnavailable.insert(id)
+                    }
+                }
             }
-            let id = EventHotKeyID(signature: Self.signature, id: shortcut.rawValue)
-            var ref: EventHotKeyRef?
-            if !taken, RegisterEventHotKey(shortcut.action.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(),
-                                           OptionBits(kEventHotKeyExclusive), &ref) == noErr, let ref {
-                hotKeys.append(ref)
-            } else {
-                unavailable.append(shortcut.title)
-            }
+            try persist()
+        } catch {
+            for (id, binding) in next where active[id] == nil { UnregisterEventHotKey(binding.ref) }
+            throw error
         }
-        return unavailable.isEmpty ? nil : "\(unavailable.joined(separator: "、")) 不可用，可使用下方按钮。"
+        for (id, binding) in active where next[id] == nil { UnregisterEventHotKey(binding.ref) }
+        active = next
+        unavailableIDs = stillUnavailable
+        held.formIntersection(next.keys)
+        return unavailable.isEmpty ? nil : "快捷键不可用：\(unavailable.joined(separator: "、"))。"
     }
 
     private func handle(_ event: EventRef) -> OSStatus {
         var id = EventHotKeyID()
         guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                 nil, MemoryLayout.size(ofValue: id), nil, &id) == noErr,
-              id.signature == Self.signature, let shortcut = Shortcut(rawValue: id.id) else { return OSStatus(eventNotHandledErr) }
+              id.signature == Self.signature, let binding = active[id.id] else { return OSStatus(eventNotHandledErr) }
         if GetEventKind(event) == kEventHotKeyReleased {
-            held.remove(shortcut)
-        } else if held.insert(shortcut).inserted {
-            perform(shortcut.action)
+            held.remove(id.id)
+        } else if held.insert(id.id).inserted, intercept?(binding.chord) != true {
+            perform(binding.action)
         }
         return noErr
     }
 
     func unregister() {
-        for ref in hotKeys { UnregisterEventHotKey(ref) }
-        hotKeys.removeAll()
+        for binding in active.values { UnregisterEventHotKey(binding.ref) }
+        active.removeAll()
+        unavailableIDs.removeAll()
         if let handler { RemoveEventHandler(handler) }
         handler = nil
         held.removeAll()
