@@ -28,7 +28,7 @@ final class IslandController: NSObject, NSApplicationDelegate {
         let image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "LC Prompter")
         image?.isTemplate = true
         item.button?.image = image
-        item.button?.toolTip = "LC Prompter · Fn + 1 截屏解新题 · Fn + 0 显示/隐藏答案"
+        item.button?.toolTip = "LC Prompter · 按住 Fn 或 ⌃⇧⌘，按 1 解新题，按 0 显示/隐藏答案"
         item.button?.target = self
         item.button?.action = #selector(toggleSettings)
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -208,7 +208,7 @@ private struct AnswerView: View {
             case .loading:
                 HStack(spacing: 10) { ProgressView().controlSize(.small); Text("正在解题…") }
             case .capturePermission:
-                Text("请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 LC Prompter，重新打开应用后再按 Fn + 1。")
+                Text("请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 LC Prompter，重新打开应用后再截屏解题。")
             case .error(let message):
                 Text(verbatim: message)
             case .answer(.text(let text)):

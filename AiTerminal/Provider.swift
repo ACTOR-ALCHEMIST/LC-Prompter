@@ -9,8 +9,14 @@ nonisolated struct PromptError: LocalizedError {
 }
 
 nonisolated struct Provider {
+    static let recommendedModel = "gpt-6.1-terra"
     let endpoint: URL
     let model: String
+
+    var isOfficialOpenAI: Bool {
+        endpoint.host?.lowercased() == "api.openai.com" && (endpoint.port ?? 443) == 443
+            && endpoint.path == "/v1/chat/completions"
+    }
 
     init(address: String, model: String) throws {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,11 +46,22 @@ struct ProviderPreferences: Codable, Equatable {
     }
     var model: String
     var key: String
+    // v1.0 files lack this field. A later explicit choice of the old model must persist.
+    private var preferencesVersion: Int? = 2
 
     static var initial: Self {
-        // Older versions already saved the address and model in defaults.
-        Self(address: UserDefaults.standard.string(forKey: "provider.address") ?? "https://api.openai.com/v1",
-             model: UserDefaults.standard.string(forKey: "provider.model") ?? "gpt-4o-mini", key: "")
+        let defaults = UserDefaults.standard
+        return Self(address: defaults.string(forKey: "provider.address") ?? "https://api.openai.com/v1",
+                    model: defaults.string(forKey: "provider.model") ?? "gpt-4o-mini", key: "").upgradingLegacyDefault()
+    }
+
+    private func upgradingLegacyDefault() -> Self {
+        var settings = self
+        settings.preferencesVersion = 2
+        if model == "gpt-4o-mini", let provider = try? Provider(address: address, model: model), provider.isOfficialOpenAI {
+            settings.model = Provider.recommendedModel
+        }
+        return settings
     }
 
     static var fileURL: URL {
@@ -55,7 +72,8 @@ struct ProviderPreferences: Codable, Equatable {
 
     static func load(from file: URL = fileURL) throws -> Self {
         do {
-            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+            let settings = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+            return settings.preferencesVersion == nil ? settings.upgradingLegacyDefault() : settings
         } catch CocoaError.fileReadNoSuchFile {
             return initial
         }

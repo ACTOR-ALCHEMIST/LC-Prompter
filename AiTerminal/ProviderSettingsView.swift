@@ -37,10 +37,12 @@ struct ProviderSettingsView: View {
                 } catch { self.error = error.localizedDescription }
             }
             Divider()
+            Text("按住 Fn 或 Control + Shift + Command，按 1 解题，按 0 显示或隐藏答案。")
+                .font(.callout)
             if let shortcutIssue { Text(shortcutIssue).font(.callout).foregroundStyle(.orange) }
             HStack {
-                Button("截屏解题  Fn + 1", action: solve).disabled(stored.key.isEmpty || draft != stored)
-                Button("显示/隐藏  Fn + 0", action: toggleAnswer).disabled(!canToggleAnswer)
+                Button("截屏解题", action: solve).disabled(stored.key.isEmpty || draft != stored)
+                Button("显示/隐藏", action: toggleAnswer).disabled(!canToggleAnswer)
                 Spacer()
                 Button("退出") { NSApp.terminate(nil) }
             }

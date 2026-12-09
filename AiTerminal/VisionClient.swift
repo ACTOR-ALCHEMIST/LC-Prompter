@@ -68,7 +68,11 @@ nonisolated struct VisionClient {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": provider.model, "messages": messages])
+        var payload: [String: Any] = ["model": provider.model, "messages": messages]
+        if provider.isOfficialOpenAI && provider.model == Provider.recommendedModel {
+            payload["reasoning_effort"] = "low"
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         try Task.checkCancellation()
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw PromptError("未收到有效的 HTTP 响应。") }
