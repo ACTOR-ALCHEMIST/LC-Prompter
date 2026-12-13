@@ -37,4 +37,26 @@ extension Answer.Solution {
         """
     )
 }
+
+extension QuestionHistory {
+    static func example() -> QuestionHistory {
+        let history = QuestionHistory()
+        let first = history.add(.screenshot, title: "手写多头注意力", text: "用 PyTorch 手写 Multi-Head Attention，不调用内置注意力算子。")
+        first.answer = .solution(.attentionExample)
+        let scale = history.add(.speech, title: "为什么除以 √dₖ", text: "为什么要把 Q、K 的点积除以 √dₖ？")
+        scale.answer = .solution(.init(idea: "让注意力分数的尺度保持稳定。",
+                                       principle: "假设各分量独立、均值为 0、方差为 1，点积的方差为 dₖ。缩放后方差回到 1，能减轻 softmax 饱和。",
+                                       steps: [], code: "scores = q @ k.transpose(-2, -1)\nscores = scores / math.sqrt(q.size(-1))"))
+        let softmax = history.add(.screenshot, title: "数值稳定的 Softmax", text: "如何避免 softmax 计算时上溢？")
+        softmax.answer = .solution(.init(idea: "先减去每行的最大值，再计算指数和归一化。",
+            principle: "所有元素减去同一个常数不会改变概率分布，最大的指数项变为 1。",
+            steps: [], code: "e = (x - x.amax(-1, keepdim=True)).exp()\np = e / e.sum(-1, keepdim=True)"))
+        let mask = history.add(.speech, title: "合并两种掩码", text: "怎样同时使用 causal mask 和 padding mask？")
+        mask.answer = .text("如果两个掩码的 True 都表示需要屏蔽，就取并集。在 softmax 前将屏蔽位置赋为负无穷，并单独处理整行被屏蔽的情况。")
+        let kv = history.add(.speech, title: "KV Cache 的作用", text: "自回归推理中为什么能缓存 K 和 V？")
+        kv.answer = .text("在标准因果注意力中，后续 token 不会改变旧位置的输出。解码时只需把新 token 的键和值追加到缓存，再用当前查询计算注意力。")
+        history.select(first)
+        return history
+    }
+}
 #endif

@@ -9,8 +9,29 @@ nonisolated private final class MockVision: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         let url = request.url!
         precondition(url.absoluteString == "https://example.invalid/v1/chat/completions")
-        let answer: [String: Any] = ["idea": "离线测试", "principle": "原理", "steps": ["步骤"],
+        var answer: [String: Any] = ["idea": "离线测试", "principle": "原理", "steps": ["步骤"],
                                      "code": String(repeating: "print(1)\n", count: 100)]
+        let dataIn = request.httpBody ?? {
+            guard let stream = request.httpBodyStream else { return Data() }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let size = stream.read(&buffer, maxLength: buffer.count)
+                guard size > 0 else { break }
+                data.append(contentsOf: buffer.prefix(size))
+            }
+            return data
+        }()
+        let payload = try! JSONSerialization.jsonObject(with: dataIn) as! [String: Any]
+        let messages = payload["messages"] as! [[String: Any]]
+        if let content = messages.last?["content"] as? String, content.contains("\"recent\"") {
+            let input = try! JSONSerialization.jsonObject(with: Data(content.utf8)) as! [String: Any]
+            let text = (input["recent"] as! [String]).last!
+            let slot = text == "不能排序" ? 3 : 0
+            answer = ["items": [["slot": slot, "title": text, "question": text]]]
+        }
         let content = String(decoding: try! JSONSerialization.data(withJSONObject: answer), as: UTF8.self)
         let data = try! JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content]]]])
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
@@ -18,6 +39,18 @@ nonisolated private final class MockVision: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
     }
+}
+
+@MainActor
+private final class FixtureSpeech: SpeechSession {
+    var onStatus: ((String?) -> Void)?
+    let interpreter: VoiceInterpreter
+    var ready = false
+    init(_ history: QuestionHistory, _ client: VisionClient, _ settings: ProviderPreferences) throws {
+        interpreter = try VoiceInterpreter(history: history, client: client, settings: settings)
+    }
+    func start(settings: ProviderPreferences) { ready = true; onStatus?(nil) }
+    func stop() { ready = false; interpreter.stop() }
 }
 
 // Standalone macOS integration test. Only dispatch events to our own Carbon target.
@@ -43,8 +76,10 @@ enum OverlaySmoke {
         send(action, released: true)
     }
 
-    static func scrollKeysAreFree() -> Bool {
-        for action in [ShortcutAction.scrollUp, .scrollDown] {
+    static func scrollKeysAreFree() -> Bool { free([.scrollUp, .scrollDown]) }
+
+    static func free(_ actions: [ShortcutAction]) -> Bool {
+        for action in actions {
             let chord = defaults[action]!
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(chord.code, chord.modifiers, EventHotKeyID(signature: 1, id: chord.id),
@@ -61,7 +96,7 @@ enum OverlaySmoke {
          "shortcuts":{"primary":{"solve":{"keyName":"1","modifiers":131072,"code":18}}}}
         """
         var settings = try JSONDecoder().decode(ProviderPreferences.self, from: Data(legacy.utf8))
-        precondition(ShortcutAction.allCases.map { settings.keyBindings[$0]?.title } == ["⌥ 1", "⌥ 2", "⌥ 3", "⌥ 0"])
+        precondition(ShortcutAction.allCases.map { settings.keyBindings[$0]?.title } == (Array(1...9) + [0]).map { "⌥ \($0)" })
         settings.keyBindings[.scrollDown] = nil
         settings.keyBindings[.solve] = .digit(7, with: .controlShift)
         let data = try JSONEncoder().encode(settings)
@@ -109,9 +144,74 @@ enum OverlaySmoke {
         precondition(openAI["thinking"] == nil && openAI["reasoning_effort"] as? String == "low")
     }
 
+    static func checkVoice(app: NSApplication, client: VisionClient) async throws {
+        var speech: FixtureSpeech!
+        let controller = IslandController(client: client, makeSession: { h, c, settings in
+            speech = try FixtureSpeech(h, c, settings)
+            return speech
+        }, loadSettings: {
+            var settings = ProviderPreferences.initial
+            settings.address = "https://example.invalid"
+            settings.key = "dummy"
+            settings.bailianKey = "fixture"
+            return settings
+        }, capture: { _ in preconditionFailure("Audio must not capture the screen") })
+        let note = Notification(name: NSApplication.didFinishLaunchingNotification)
+        controller.applicationDidFinishLaunching(note)
+        defer { controller.applicationWillTerminate(note) }
+        let history = controller.history
+        precondition(free([.askVoice] + ShortcutAction.slots))
+        controller.perform(NSSelectorFromString("toggleSpeech"))
+        precondition(!free([.askVoice]))
+        let live = speech.interpreter
+        live.receive(id: 1, text: "两数之和", final: true)
+        try await Task.sleep(for: .milliseconds(190))
+        guard let panel = app.windows.compactMap({ $0 as? AnswerPanel }).first(where: { $0.isVisible }),
+              let first = history.entries.first else { preconditionFailure("Missing voice sidebar") }
+        precondition(panel.frame.width <= 231 && history.selected == nil && first.answer == nil)
+        precondition(!free([.history3]) && free([.history4, .history5, .history6, .history7]))
+        tap(.askVoice)
+        try await Task.sleep(for: .milliseconds(180))
+        precondition(history.selected === first && first.answer != nil && history.entries.count == 1)
+        tap(.scrollDown)
+        let offset = panel.scrollOffset
+        tap(.toggleAnswer)
+        precondition(!panel.isVisible && free(ShortcutAction.slots))
+        live.receive(id: 2, text: "不能排序", final: true)
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(first.needsUpdate && !panel.isVisible && history.entries.count == 1)
+        tap(.toggleAnswer)
+        precondition(panel.scrollOffset == offset)
+        tap(.history3)
+        try await Task.sleep(for: .milliseconds(150))
+        precondition(!first.needsUpdate && first.answer != nil)
+        tap(.scrollDown)
+        tap(.toggleAnswer)
+        live.receive(id: 3, text: "能优化吗", final: false)
+        tap(.askVoice)
+        try await Task.sleep(for: .milliseconds(180))
+        precondition(history.entries.count == 2 && history.selected?.text == "能优化吗" && panel.isVisible)
+        precondition(first.position.offset == offset)
+        for id in 4...7 {
+            live.receive(id: id, text: "新题\(id)", final: true)
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        precondition(history.entries.map(\.slot.rawValue) == [4, 5, 6, 7, 3])
+        precondition(history.selected?.text == "能优化吗")
+        controller.perform(NSSelectorFromString("toggleSpeech"))
+        precondition(free([.askVoice]) && !free([.history3]) && live.window.segments.isEmpty)
+        tap(.history3)
+        try await Task.sleep(for: .milliseconds(160))
+        precondition(history.selected?.text == "新题7" && history.selected?.answer != nil)
+        tap(.toggleAnswer)
+    }
+
     static func main() async throws {
         try checkPreferences()
         try checkDeepSeek()
+        try BailianStreamTests.run()
+        try SystemAudioTests.run()
+        try HistoryTests.run()
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
@@ -119,6 +219,7 @@ enum OverlaySmoke {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockVision.self]
         let vision = VisionClient(session: URLSession(configuration: config))
+        try await checkVoice(app: app, client: vision)
         let controller = IslandController(client: vision, loadSettings: {
             var settings = ProviderPreferences.initial
             settings.address = "https://example.invalid"
@@ -139,17 +240,33 @@ enum OverlaySmoke {
         let preview = NSSelectorFromString("previewAnswer")
         controller.perform(preview)
         try await Task.sleep(for: .milliseconds(200))
-        guard let panel = app.windows.compactMap({ $0 as? AnswerPanel }).first, let screen = panel.screen else {
+        guard let panel = app.windows.compactMap({ $0 as? AnswerPanel }).first(where: { $0.isVisible }), let screen = panel.screen else {
             preconditionFailure("Missing panel")
         }
         precondition(panel.ignoresMouseEvents && !panel.canBecomeKey && !panel.canBecomeMain && !panel.isKeyWindow)
-        precondition(panel.frame.width <= 480 && panel.frame.height <= screen.visibleFrame.height * 0.30)
+        precondition(panel.frame.width <= 711 && panel.frame.width > 480 && panel.frame.height <= screen.visibleFrame.height * 0.30)
         precondition(panel.canScroll && !scrollKeysAreFree())
+        if let path = ProcessInfo.processInfo.environment["LC_PREVIEW_IMAGE"], let view = panel.contentView,
+           let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        }
         tap(.scrollUp)
         precondition(panel.scrollOffset == 0)
         tap(.scrollDown)
         let step = panel.scrollOffset
         precondition(step > 0 && step <= 72)
+        tap(.history4)
+        precondition(panel.scrollOffset == 0)
+        tap(.history4)
+        precondition(!panel.canScroll && panel.frame.width <= 231)
+        tap(.history3)
+        precondition(panel.scrollOffset == step && panel.canScroll)
+        tap(.history7)
+        tap(.history5)
+        tap(.history6)
+        tap(.history3)
+        precondition(panel.scrollOffset == step && captures == 0)
         send(.scrollDown)
         try await Task.sleep(for: .milliseconds(470))
         send(.scrollDown, released: true)
@@ -197,12 +314,25 @@ enum OverlaySmoke {
         precondition(panel.scrollOffset > 0)
         tap(.toggleAnswer)
         precondition(scrollKeysAreFree())
-        panel.present(.answer(.text("短答案")), on: screen)
-        precondition(!panel.canScroll && panel.frame.height < screen.visibleFrame.height * 0.30)
+        precondition(controller.history.entries.count == 2)
+        let first = controller.history.entries[0]
+        let second = controller.history.entries[1]
+        precondition(first.source == .screenshot && second.source == .screenshot)
+        controller.history.add(.speech, title: "新题", text: "问题")
         tap(.toggleAnswer)
+        tap(.history3)
+        precondition(controller.history.selected === first && panel.scrollOffset == offset)
+        tap(.history4)
+        precondition(controller.history.selected === second)
+        tap(.history5)
+        precondition(controller.history.selected?.source == .speech)
+        tap(.history3)
+        try await Task.sleep(for: .milliseconds(250))
+        precondition(controller.history.selected === first && controller.history.entries[2].answer != nil)
+        precondition(panel.scrollOffset == offset && captures == 2)
+        tap(.history3)
+        precondition(controller.history.selected == nil && panel.frame.width <= 231 && scrollKeysAreFree())
         tap(.toggleAnswer)
-        precondition(panel.isVisible && !panel.canScroll && scrollKeysAreFree())
-        tap(.toggleAnswer)
-        print("PASS: settings, provider requests, scrolling, toggle, reading position, background results")
+        print("PASS: settings, provider requests, ASR, PCM, FIFO history, scrolling, toggle, cached answers, background results")
     }
 }

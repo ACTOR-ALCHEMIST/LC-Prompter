@@ -96,24 +96,53 @@ struct KeyChord: Codable, Equatable {
 }
 
 enum ShortcutAction: Int, CaseIterable {
-    case solve = 1, scrollUp = 2, scrollDown = 3, toggleAnswer = 0
+    case solve = 1, askVoice, history3, history4, history5, history6, history7, scrollUp, scrollDown
+    case toggleAnswer = 0
+
+    static let slots: [Self] = [.history3, .history4, .history5, .history6, .history7]
 
     var isScroll: Bool { self == .scrollUp || self == .scrollDown }
 
     var title: String {
         switch self {
-        case .solve: "截屏解题"
+        case .solve: "截图提问"
+        case .askVoice: "语音提问"
         case .scrollUp: "向上滚动"
         case .scrollDown: "向下滚动"
-        case .toggleAnswer: "显示/隐藏答案"
+        case .toggleAnswer: "显示 / 隐藏"
+        default: "历史键 \(rawValue)"
         }
     }
 }
 
 struct ShortcutPreferences: Codable, Equatable {
+    private var version = 2
     private var bindings = Dictionary(uniqueKeysWithValues: ShortcutAction.allCases.map {
         ($0.rawValue, KeyChord.digit($0.rawValue, with: .option))
     })
+
+    init() {}
+
+    // v1.2 stored the scrolling actions as 2 and 3. Preserve custom and disabled
+    // bindings before assigning any new defaults, including after a downgrade.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let stored = try container.decode([Int: KeyChord].self, forKey: .bindings)
+        if try container.decodeIfPresent(Int.self, forKey: .version) != nil {
+            bindings = stored
+            return
+        }
+        bindings.removeAll()
+        for (old, action) in [(1, ShortcutAction.solve), (0, .toggleAnswer), (2, .scrollUp), (3, .scrollDown)] {
+            if let chord = stored[old], chord != .digit(old, with: .option) { self[action] = chord }
+        }
+        for action in ShortcutAction.allCases {
+            let old = action == .scrollUp ? 2 : action == .scrollDown ? 3 : action.rawValue
+            if (action.isScroll || action == .solve || action == .toggleAnswer) && stored[old] == nil { continue }
+            let chord = KeyChord.digit(action.rawValue, with: .option)
+            if self[action] == nil && !bindings.values.contains(where: { $0.id == chord.id }) { self[action] = chord }
+        }
+    }
 
     subscript(action: ShortcutAction) -> KeyChord? {
         get { bindings[action.rawValue] }

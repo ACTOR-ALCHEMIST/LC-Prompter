@@ -4,6 +4,8 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>LC Prompter</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>手动开启云端语音识别后，LC Prompter 会把所有应用的播放声音发送给阿里云百炼实时转写，将转写文本发送给所选模型提取问题。不会打开麦克风。</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>按下解题快捷键时，LC Prompter 会截取鼠标所在屏幕一次，并将截图发送给你配置的模型。</string>
 </dict>

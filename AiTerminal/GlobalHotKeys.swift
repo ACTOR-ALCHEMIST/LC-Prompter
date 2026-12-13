@@ -36,7 +36,7 @@ final class GlobalHotKeys {
     }
 
     /// Keep the previous shortcuts live until both registration and persistence succeed.
-    func apply(_ preferences: ShortcutPreferences, scrollEnabled: Bool, allowPartial: Bool = false,
+    func apply(_ preferences: ShortcutPreferences, enabled: Set<ShortcutAction>, allowPartial: Bool = false,
                persist: () throws -> Void = {}) throws -> String? {
         try installHandler()
         var systemKeys: Unmanaged<CFArray>?
@@ -54,7 +54,7 @@ final class GlobalHotKeys {
                 let title = chord.title
                 guard requested.insert(id).inserted else { throw PromptError("\(title) 重复，请选择不同的快捷键。") }
                 // Probe inactive bindings only when the user explicitly edits them.
-                if action.isScroll && !scrollEnabled && allowPartial { continue }
+                if !enabled.contains(action) && allowPartial { continue }
                 if let existing = active[id] {
                     next[id] = Binding(ref: existing.ref, action: action, chord: chord)
                     continue
@@ -82,13 +82,11 @@ final class GlobalHotKeys {
             for (id, binding) in next where active[id] == nil { UnregisterEventHotKey(binding.ref) }
             throw error
         }
-        if !scrollEnabled {
-            for (id, binding) in next where binding.action.isScroll {
-                if active[id] == nil { UnregisterEventHotKey(binding.ref) }
-                next[id] = nil
-            }
+        for (id, binding) in next where !enabled.contains(binding.action) {
+            if active[id] == nil { UnregisterEventHotKey(binding.ref) }
+            next[id] = nil
         }
-        stopRepeating()
+        if let id = repeatingID, next[id]?.action != active[id]?.action { stopRepeating() }
         for (id, binding) in active where next[id] == nil { UnregisterEventHotKey(binding.ref) }
         active = next
         unavailableIDs = stillUnavailable

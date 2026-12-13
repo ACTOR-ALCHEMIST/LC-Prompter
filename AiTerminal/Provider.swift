@@ -59,6 +59,22 @@ struct ProviderPreferences: Codable, Equatable {
     var key: String
     // Absent in earlier settings files. Flash otherwise defaults to high-effort thinking.
     private var deepSeekThinking: Bool?
+    // A recording session is never restored from preferences.
+    private var speechKey: String?
+    private var workspace: String?
+    private var minutes: Int?
+    var bailianKey: String {
+        get { speechKey ?? "" }
+        set { speechKey = newValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+    var workspaceID: String {
+        get { workspace ?? "" }
+        set { workspace = newValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+    var historyMinutes: Int {
+        get { min(5, max(1, minutes ?? 3)) }
+        set { minutes = min(5, max(1, newValue)) }
+    }
     var thinkingEnabled: Bool {
         get { deepSeekThinking ?? false }
         set { deepSeekThinking = newValue }
@@ -112,7 +128,7 @@ struct ProviderPreferences: Codable, Equatable {
         let provider = try makeProvider()
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
-        guard key.rangeOfCharacter(from: invalid) == nil else {
+        guard [key, bailianKey, workspaceID].allSatisfy({ $0.rangeOfCharacter(from: invalid) == nil }) else {
             throw PromptError("API Key 中含有空格或换行，请检查后再保存。")
         }
         var settings = self
