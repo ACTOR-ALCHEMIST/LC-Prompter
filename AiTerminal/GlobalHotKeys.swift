@@ -3,11 +3,9 @@ import Carbon
 
 @MainActor
 final class GlobalHotKeys {
-    enum Action { case solve, toggleAnswer }
-
     private struct Binding {
         let ref: EventHotKeyRef
-        let action: Action
+        let action: ShortcutAction
         let chord: KeyChord
     }
 
@@ -16,10 +14,12 @@ final class GlobalHotKeys {
     private var active: [UInt32: Binding] = [:]
     private var unavailableIDs: Set<UInt32> = []
     private var held: Set<UInt32> = []
+    private var repeatingID: UInt32?
+    private var repeatTask: Task<Void, Never>?
     var intercept: ((KeyChord) -> Bool)?
-    private let perform: (Action) -> Void
+    private let perform: (ShortcutAction, _ repeating: Bool) -> Void
 
-    init(perform: @escaping (Action) -> Void) { self.perform = perform }
+    init(perform: @escaping (ShortcutAction, _ repeating: Bool) -> Void) { self.perform = perform }
 
     private func installHandler() throws {
         guard handler == nil else { return }
@@ -36,7 +36,7 @@ final class GlobalHotKeys {
     }
 
     /// Keep the previous shortcuts live until both registration and persistence succeed.
-    func apply(_ preferences: ShortcutPreferences, allowPartial: Bool = false,
+    func apply(_ preferences: ShortcutPreferences, scrollEnabled: Bool, allowPartial: Bool = false,
                persist: () throws -> Void = {}) throws -> String? {
         try installHandler()
         var systemKeys: Unmanaged<CFArray>?
@@ -47,34 +47,34 @@ final class GlobalHotKeys {
         var unavailable: [String] = []
         var stillUnavailable: Set<UInt32> = []
         do {
-            for group in [preferences.primary, preferences.alternate] {
-                for (choice, action) in [(group.solve, Action.solve), (group.toggle, .toggleAnswer)] {
-                    guard let chord = choice else { continue }
-                    guard chord.isUsable else { throw PromptError("请重新选择有效的快捷键。") }
-                    let id = chord.id
-                    let title = chord.title
-                    guard requested.insert(id).inserted else { throw PromptError("\(title) 重复，请选择不同的快捷键。") }
-                    if let existing = active[id] {
-                        next[id] = Binding(ref: existing.ref, action: action, chord: chord)
-                        continue
+            for action in ShortcutAction.allCases {
+                guard let chord = preferences[action] else { continue }
+                guard chord.isUsable else { throw PromptError("请重新选择有效的快捷键。") }
+                let id = chord.id
+                let title = chord.title
+                guard requested.insert(id).inserted else { throw PromptError("\(title) 重复，请选择不同的快捷键。") }
+                // Probe inactive bindings only when the user explicitly edits them.
+                if action.isScroll && !scrollEnabled && allowPartial { continue }
+                if let existing = active[id] {
+                    next[id] = Binding(ref: existing.ref, action: action, chord: chord)
+                    continue
+                }
+                let taken = system.contains {
+                    $0[kHISymbolicHotKeyEnabled as String] as? Bool == true
+                        && $0[kHISymbolicHotKeyCode as String] as? UInt32 == chord.code
+                        && $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == chord.modifiers
+                }
+                var ref: EventHotKeyRef?
+                let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
+                if !taken, RegisterEventHotKey(chord.code, chord.modifiers, hotKeyID, GetApplicationEventTarget(),
+                                               OptionBits(kEventHotKeyExclusive), &ref) == noErr, let ref {
+                    next[id] = Binding(ref: ref, action: action, chord: chord)
+                } else {
+                    if !allowPartial && !unavailableIDs.contains(id) {
+                        throw PromptError("\(title) 已被占用或不可用，请选择其他组合。")
                     }
-                    let taken = system.contains {
-                        $0[kHISymbolicHotKeyEnabled as String] as? Bool == true
-                            && $0[kHISymbolicHotKeyCode as String] as? UInt32 == chord.code
-                            && $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == chord.modifiers
-                    }
-                    var ref: EventHotKeyRef?
-                    let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
-                    if !taken, RegisterEventHotKey(chord.code, chord.modifiers, hotKeyID, GetApplicationEventTarget(),
-                                                   OptionBits(kEventHotKeyExclusive), &ref) == noErr, let ref {
-                        next[id] = Binding(ref: ref, action: action, chord: chord)
-                    } else {
-                        if !allowPartial && !unavailableIDs.contains(id) {
-                            throw PromptError("\(title) 已被占用或不可用，请选择其他组合。")
-                        }
-                        unavailable.append(title)
-                        stillUnavailable.insert(id)
-                    }
+                    unavailable.append(title)
+                    stillUnavailable.insert(id)
                 }
             }
             try persist()
@@ -82,6 +82,13 @@ final class GlobalHotKeys {
             for (id, binding) in next where active[id] == nil { UnregisterEventHotKey(binding.ref) }
             throw error
         }
+        if !scrollEnabled {
+            for (id, binding) in next where binding.action.isScroll {
+                if active[id] == nil { UnregisterEventHotKey(binding.ref) }
+                next[id] = nil
+            }
+        }
+        stopRepeating()
         for (id, binding) in active where next[id] == nil { UnregisterEventHotKey(binding.ref) }
         active = next
         unavailableIDs = stillUnavailable
@@ -96,13 +103,36 @@ final class GlobalHotKeys {
               id.signature == Self.signature, let binding = active[id.id] else { return OSStatus(eventNotHandledErr) }
         if GetEventKind(event) == kEventHotKeyReleased {
             held.remove(id.id)
+            if repeatingID == id.id { stopRepeating() }
         } else if held.insert(id.id).inserted, intercept?(binding.chord) != true {
-            perform(binding.action)
+            if binding.action.isScroll { startRepeating(binding) }
+            perform(binding.action, false)
         }
         return noErr
     }
 
+    private func startRepeating(_ binding: Binding) {
+        stopRepeating()
+        repeatingID = binding.chord.id
+        repeatTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(320))
+                while !Task.isCancelled {
+                    self?.perform(binding.action, true)
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+            } catch { /* Released, hidden, or rebound. */ }
+        }
+    }
+
+    private func stopRepeating() {
+        repeatTask?.cancel()
+        repeatTask = nil
+        repeatingID = nil
+    }
+
     func unregister() {
+        stopRepeating()
         for binding in active.values { UnregisterEventHotKey(binding.ref) }
         active.removeAll()
         unavailableIDs.removeAll()

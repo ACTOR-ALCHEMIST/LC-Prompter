@@ -9,8 +9,9 @@ import SwiftUI
 final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     private let recorder = ShortcutRecorder()
     private var preferencesWindow: NSWindow?
-    private var overlay: AnswerPanel?
+    private let overlay = AnswerPanel()
     private let client: VisionClient
+    private let loadSettings: @MainActor () throws -> ProviderPreferences
     private let capture: (CGDirectDisplayID) async throws -> Data
     private var statusItem: NSStatusItem?
     private var request: Task<Void, Never>?
@@ -19,7 +20,10 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var settings = ProviderPreferences.initial
     private var settingsError: String?
 
-    init(client: VisionClient = VisionClient(), capture: @escaping (CGDirectDisplayID) async throws -> Data = Screenshot.jpeg) {
+    init(client: VisionClient = VisionClient(),
+         loadSettings: @escaping @MainActor () throws -> ProviderPreferences = { try ProviderPreferences.load() },
+         capture: @escaping (CGDirectDisplayID) async throws -> Data = { try await Screenshot.jpeg(displayID: $0) }) {
+        self.loadSettings = loadSettings
         self.client = client
         self.capture = capture
     }
@@ -32,7 +36,11 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         item.button?.toolTip = "LC Prompter"
         let menu = NSMenu()
         menu.addItem(withTitle: "截屏解题", action: #selector(solve), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "显示/隐藏答案", action: #selector(toggleAnswer), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "向上滚动", action: #selector(scrollUp), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "向下滚动", action: #selector(scrollDown), keyEquivalent: "").target = self
+        menu.addItem(withTitle: ShortcutAction.toggleAnswer.title, action: #selector(toggleAnswer), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "预览长答案（离线）", action: #selector(previewAnswer), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Preferences…", action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
@@ -41,19 +49,27 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         statusItem = item
         installEditingMenu()
 
-        let shortcuts = GlobalHotKeys { [weak self] action in
+        let shortcuts = GlobalHotKeys { [weak self] action, repeating in
             switch action {
             case .solve: self?.solve()
             case .toggleAnswer: self?.toggleAnswer()
+            case .scrollUp, .scrollDown:
+                self?.overlay.scroll(up: action == .scrollUp, repeating: repeating)
             }
         }
         shortcuts.intercept = { [weak recorder] chord in recorder?.accept(chord) ?? false }
         self.shortcuts = shortcuts
-        do { settings = try ProviderPreferences.load() }
+        do { settings = try loadSettings() }
         catch { settingsError = "无法读取本地设置，请重新填写并保存。" }
-        do { shortcutIssue = try shortcuts.apply(settings.keyBindings, allowPartial: true) }
-        catch { shortcutIssue = error.localizedDescription }
-        if shortcutIssue != nil { item.button?.toolTip = "部分快捷键不可用，请在 Preferences 中调整。" }
+        refreshShortcuts()
+        if CommandLine.arguments.contains("--preview") { previewAnswer() }
+    }
+
+    private func refreshShortcuts() {
+        do {
+            shortcutIssue = try shortcuts?.apply(settings.keyBindings, scrollEnabled: overlay.canScroll, allowPartial: true)
+        } catch { shortcutIssue = error.localizedDescription }
+        statusItem?.button?.toolTip = shortcutIssue ?? "LC Prompter"
     }
 
     private func installEditingMenu() {
@@ -75,8 +91,9 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
-        case #selector(solve): request == nil
-        case #selector(toggleAnswer): overlay != nil
+        case #selector(solve), #selector(previewAnswer): request == nil
+        case #selector(scrollUp), #selector(scrollDown): overlay.canScroll
+        case #selector(toggleAnswer): overlay.hasContent
         default: true
         }
     }
@@ -128,7 +145,7 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if let settingsError { throw PromptError(settingsError) }
         var next = settings
         next.keyBindings = value
-        shortcutIssue = try shortcuts.apply(value) { settings = try next.save() }
+        shortcutIssue = try shortcuts.apply(value, scrollEnabled: overlay.canScroll) { settings = try next.save() }
         statusItem?.button?.toolTip = shortcutIssue ?? "LC Prompter"
         return shortcutIssue
     }
@@ -147,32 +164,43 @@ final class IslandController: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let pointer = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main,
               let displayID = screen.cgDirectDisplayID else { return }
-        let panel = overlay ?? AnswerPanel()
-        overlay = panel
         let missingKey = configuration.key.isEmpty
-        panel.update(missingKey ? .error("请点菜单栏图标 → Preferences…，填写 API Key 并保存。") : .loading, on: screen)
-        panel.setShown(true)
+        overlay.present(missingKey ? .error("请点菜单栏图标 → Preferences…，填写 API Key 并保存。") : .loading, on: screen)
+        refreshShortcuts()
         guard !missingKey else { return }
         request = Task {
             defer { if !Task.isCancelled { request = nil } }
             do {
-                let provider = try Provider(address: configuration.address, model: configuration.model)
+                try Task.checkCancellation()
+                let provider = try configuration.makeProvider()
                 let jpeg = try await capture(displayID)
                 try Task.checkCancellation()
                 let answer = try await client.solve(jpeg: jpeg, provider: provider, key: configuration.key)
                 try Task.checkCancellation()
-                panel.update(.answer(answer), on: screen)
+                overlay.update(.answer(answer), on: screen)
+                refreshShortcuts()
             } catch {
                 guard !Task.isCancelled else { return }
                 let denied = (error as? SCStreamError)?.code == .userDeclined
-                panel.update(denied ? .capturePermission : .error(error.localizedDescription), on: screen)
+                overlay.update(denied ? .capturePermission : .error(error.localizedDescription), on: screen)
             }
         }
     }
 
+    @objc private func scrollUp() { overlay.scroll(up: true) }
+    @objc private func scrollDown() { overlay.scroll(up: false) }
+
     @objc private func toggleAnswer() {
-        guard let overlay else { return }
-        overlay.setShown(!overlay.isVisible)
+        guard overlay.hasContent else { return }
+        overlay.toggleVisibility()
+        refreshShortcuts()
+    }
+
+    @objc private func previewAnswer() {
+        guard request == nil, let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main else { return }
+        overlay.present(.answer(.solution(.attentionExample)), on: screen)
+        refreshShortcuts()
     }
 }
 
@@ -184,13 +212,19 @@ enum PanelContent {
 }
 
 final class AnswerPanel: NSPanel {
+    // A notice can fade automatically while the user still wants the answer.
+    private enum Presentation { case empty, automatic, hiddenByUser }
+    private var presentation = Presentation.empty
     private var showsNotice = false
-    private var wantsPresentation = false
+    private let position = ReadingPosition()
     private var dismissal: Task<Void, Never>?
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         title = "LC Prompter"
+        ignoresMouseEvents = true
+        isMovable = false
+        animationBehavior = .none
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -202,32 +236,58 @@ final class AnswerPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    func setShown(_ shown: Bool) {
-        wantsPresentation = shown
-        if shown { orderFrontRegardless() } else { orderOut(nil) }
+    var hasContent: Bool { presentation != .empty }
+    var canScroll: Bool { isVisible && !showsNotice && position.limit > 0 }
+    var scrollOffset: CGFloat { position.offset }
+
+    func scroll(up: Bool, repeating: Bool = false) {
+        guard canScroll else { return }
+        let distance = repeating ? 5 : min(72, position.viewport * 0.8)
+        let next = min(position.limit, max(0, position.offset + (up ? -distance : distance)))
+        guard next != position.offset else { return }
+        withAnimation(repeating ? nil : .easeOut(duration: 0.13)) { position.offset = next }
+    }
+
+    func toggleVisibility() {
+        guard hasContent else { return }
+        if isVisible {
+            presentation = .hiddenByUser
+            orderOut(nil)
+        } else {
+            presentation = .automatic
+            orderFrontRegardless()
+        }
         scheduleNoticeFade()
+    }
+
+    func present(_ message: PanelContent, on screen: NSScreen) {
+        presentation = .automatic
+        update(message, on: screen)
     }
 
     func update(_ message: PanelContent, on screen: NSScreen) {
         let visible = screen.visibleFrame
-        let width = min(520, visible.width - 24)
-        let body = AnswerView(message: message).padding(16).frame(width: width, alignment: .leading)
+        let width = min(480, visible.width - 24)
+        let body = AnswerView(message: message)
+            .padding(.horizontal, 16)
+            .frame(width: width, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
         let naturalHeight = ceil(NSHostingView(rootView: body).fittingSize.height)
-        let height = min(naturalHeight, visible.height * 0.52)
-        let card = ScrollView { body }
-            .scrollDisabled(naturalHeight <= height)
+        let height = min(naturalHeight + 24, floor(visible.height * 0.30))
+        position.viewport = height - 24
+        position.limit = max(0, naturalHeight - position.viewport)
+        position.offset = 0
+        let card = AnswerViewport(content: body, position: position)
             .frame(width: width, height: height)
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.08).opacity(0.87)))
+            .background(RoundedRectangle(cornerRadius: 14).fill(Color(white: 0.06).opacity(0.85)))
             .environment(\.colorScheme, .dark)
+            .textSelection(.disabled)
+            .allowsHitTesting(false)
         contentView = NSHostingView(rootView: card)
         let top = visible.maxY - min(72, visible.height * 0.08)
         setFrame(NSRect(x: visible.midX - width / 2, y: top - height, width: width, height: height), display: true)
-        switch message {
-        case .answer: showsNotice = false
-        case .loading, .capturePermission, .error: showsNotice = true
-        }
-        if wantsPresentation { orderFrontRegardless() }
+        if case .answer = message { showsNotice = false } else { showsNotice = true }
+        if presentation == .automatic { orderFrontRegardless() }
         scheduleNoticeFade()
     }
 
@@ -257,6 +317,36 @@ final class AnswerPanel: NSPanel {
     }
 }
 
+@Observable
+private final class ReadingPosition {
+    var offset: CGFloat = 0
+    var limit: CGFloat = 0
+    var viewport: CGFloat = 0
+}
+
+// Only the rendered content moves. No native scroll view or synthetic input.
+private struct AnswerViewport<Content: View>: View {
+    let content: Content
+    let position: ReadingPosition
+
+    var body: some View {
+        content
+            .offset(y: -position.offset)
+            .frame(height: position.viewport, alignment: .top)
+            .clipped()
+            .overlay(alignment: .topTrailing) {
+                if position.limit > 0 {
+                    let height = position.viewport
+                    let thumb = max(12, height * height / (height + position.limit))
+                    Capsule()
+                        .fill(.white.opacity(0.48))
+                        .frame(width: 3, height: thumb)
+                        .offset(x: -6, y: (height - thumb) * position.offset / position.limit)
+                }
+            }
+    }
+}
+
 private struct AnswerView: View {
     let message: PanelContent
 
@@ -273,11 +363,14 @@ private struct AnswerView: View {
                 Text(verbatim: text)
             case .answer(.solution(let solution)):
                 section("思路", solution.idea)
+                if let principle = solution.principle, !principle.isEmpty {
+                    section("原理", principle)
+                }
                 if !solution.steps.isEmpty {
-                    section("极简解法", solution.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
+                    section("步骤", solution.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n"))
                 }
                 if !solution.code.isEmpty {
-                    section("简单代码", solution.code, monospaced: true)
+                    section("核心代码", solution.code, monospaced: true)
                 }
             }
         }

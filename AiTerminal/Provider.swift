@@ -10,15 +10,23 @@ nonisolated struct PromptError: LocalizedError {
 
 nonisolated struct Provider {
     static let recommendedModel = "gpt-6.1-terra"
+    static let deepSeekFlash = "deepseek-flash"
     let endpoint: URL
     let model: String
+    let deepSeekThinking: Bool
 
     var isOfficialOpenAI: Bool {
         endpoint.host?.lowercased() == "api.openai.com" && (endpoint.port ?? 443) == 443
             && endpoint.path == "/v1/chat/completions"
     }
 
-    init(address: String, model: String) throws {
+    var usesDeepSeekFlash: Bool {
+        model == Self.deepSeekFlash && endpoint.host?.lowercased() == "api.deepseek.com"
+            && (endpoint.port ?? 443) == 443
+            && ["/chat/completions", "/v1/chat/completions"].contains(endpoint.path)
+    }
+
+    init(address: String, model: String, deepSeekThinking: Bool = false) throws {
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parts = URLComponents(string: address), parts.scheme?.lowercased() == "https",
               let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
@@ -27,7 +35,9 @@ nonisolated struct Provider {
         }
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw PromptError("请填写支持图片输入的模型名称。") }
-        if url.path.isEmpty || url.path == "/" { url.appendPathComponent("v1") }
+        if (url.path.isEmpty || url.path == "/") && host.lowercased() != "api.deepseek.com" {
+            url.appendPathComponent("v1")
+        }
         if url.pathComponents.suffix(2) != ["chat", "completions"] {
             url.appendPathComponent("chat/completions")
         } else if url.hasDirectoryPath {
@@ -35,6 +45,7 @@ nonisolated struct Provider {
         }
         self.endpoint = url
         self.model = model
+        self.deepSeekThinking = deepSeekThinking
     }
 }
 
@@ -46,10 +57,23 @@ struct ProviderPreferences: Codable, Equatable {
     }
     var model: String
     var key: String
-    private var shortcuts: ShortcutPreferences?
+    // Absent in earlier settings files. Flash otherwise defaults to high-effort thinking.
+    private var deepSeekThinking: Bool?
+    var thinkingEnabled: Bool {
+        get { deepSeekThinking ?? false }
+        set { deepSeekThinking = newValue }
+    }
+
+    func makeProvider() throws -> Provider {
+        try Provider(address: address, model: model, deepSeekThinking: thinkingEnabled)
+    }
+
+    // Retain v1.1 primary/alternate bindings for older builds sharing this file.
+    private var shortcuts: [String: [String: KeyChord]]?
+    private var overlayShortcuts: ShortcutPreferences?
     var keyBindings: ShortcutPreferences {
-        get { shortcuts ?? ShortcutPreferences() }
-        set { shortcuts = newValue }
+        get { overlayShortcuts ?? ShortcutPreferences() }
+        set { overlayShortcuts = newValue }
     }
     // v1.0 files lack this field. A later explicit choice of the old model must persist.
     private var preferencesVersion: Int? = 2
@@ -85,7 +109,7 @@ struct ProviderPreferences: Codable, Equatable {
     }
 
     func save(to file: URL = fileURL) throws -> Self {
-        let provider = try Provider(address: address, model: model)
+        let provider = try makeProvider()
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
         guard key.rangeOfCharacter(from: invalid) == nil else {

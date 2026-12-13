@@ -4,15 +4,13 @@ import Combine
 
 @MainActor
 final class ShortcutRecorder: ObservableObject {
-    enum Slot { case primarySolve, primaryToggle, alternateSolve, alternateToggle }
-
-    @Published private(set) var slot: Slot?
+    @Published private(set) var slot: ShortcutAction?
     @Published private(set) var hint: String?
     private var monitor: Any?
     private var assign: ((KeyChord) -> Void)?
     private weak var window: NSWindow?
 
-    func begin(_ slot: Slot, in window: NSWindow?, assign: @escaping (KeyChord) -> Void) {
+    func begin(_ slot: ShortcutAction, in window: NSWindow?, assign: @escaping (KeyChord) -> Void) {
         stop()
         guard let window, window.isKeyWindow else { return }
         self.slot = slot

@@ -3,10 +3,11 @@ import AppKit
 import Carbon
 
 enum ShortcutModifier: CaseIterable {
-    case fn, controlShiftCommand, controlOptionShift, controlShift
+    case option, fn, controlShiftCommand, controlOptionShift, controlShift
 
     var title: String {
         switch self {
+        case .option: "Option"
         case .fn: "Fn"
         case .controlShiftCommand: "Control + Shift + Command"
         case .controlOptionShift: "Control + Option + Shift"
@@ -16,6 +17,7 @@ enum ShortcutModifier: CaseIterable {
 
     var mask: UInt32 {
         switch self {
+        case .option: UInt32(optionKey)
         case .fn: UInt32(kEventKeyModifierFnMask)
         case .controlShiftCommand: UInt32(controlKey | shiftKey | cmdKey)
         case .controlOptionShift: UInt32(controlKey | optionKey | shiftKey)
@@ -93,13 +95,29 @@ struct KeyChord: Codable, Equatable {
     }
 }
 
-struct ShortcutGroup: Codable, Equatable {
-    var solve: KeyChord?
-    var toggle: KeyChord?
+enum ShortcutAction: Int, CaseIterable {
+    case solve = 1, scrollUp = 2, scrollDown = 3, toggleAnswer = 0
+
+    var isScroll: Bool { self == .scrollUp || self == .scrollDown }
+
+    var title: String {
+        switch self {
+        case .solve: "截屏解题"
+        case .scrollUp: "向上滚动"
+        case .scrollDown: "向下滚动"
+        case .toggleAnswer: "显示/隐藏答案"
+        }
+    }
 }
 
 struct ShortcutPreferences: Codable, Equatable {
-    var primary = ShortcutGroup(solve: .digit(1, with: .fn), toggle: .digit(0, with: .fn))
-    var alternate = ShortcutGroup(solve: .digit(1, with: .controlShiftCommand), toggle: .digit(0, with: .controlShiftCommand))
+    private var bindings = Dictionary(uniqueKeysWithValues: ShortcutAction.allCases.map {
+        ($0.rawValue, KeyChord.digit($0.rawValue, with: .option))
+    })
+
+    subscript(action: ShortcutAction) -> KeyChord? {
+        get { bindings[action.rawValue] }
+        set { bindings[action.rawValue] = newValue }
+    }
 }
 #endif

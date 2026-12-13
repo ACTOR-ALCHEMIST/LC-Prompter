@@ -26,6 +26,12 @@ struct ProviderSettingsView: View {
                     GridRow { Text("API 地址"); TextField("https://api.openai.com/v1", text: $draft.address) }
                     GridRow { Text("视觉模型"); TextField(Provider.recommendedModel, text: $draft.model) }
                     GridRow { Text("API Key"); SecureField("输入服务商密钥", text: $draft.key) }
+                    if (try? draft.makeProvider().usesDeepSeekFlash) == true {
+                        GridRow {
+                            Text("DeepSeek")
+                            Toggle("加强推理（适合难题，等待时间更长）", isOn: $draft.thinkingEnabled)
+                        }
+                    }
                 }
                 .textFieldStyle(.roundedBorder)
                 .padding(8)
@@ -33,23 +39,15 @@ struct ProviderSettingsView: View {
             GroupBox("快捷键") {
                 VStack(alignment: .leading, spacing: 10) {
                     Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
-                        GridRow {
-                            Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
-                            Text("主用")
-                            Text("备用")
-                        }
-                        .font(.caption).foregroundStyle(.secondary)
-                        GridRow {
-                            Text("截屏解题")
-                            shortcutCell(.primarySolve, shortcuts.primary.solve)
-                            shortcutCell(.alternateSolve, shortcuts.alternate.solve)
-                        }
-                        GridRow {
-                            Text("显示/隐藏")
-                            shortcutCell(.primaryToggle, shortcuts.primary.toggle)
-                            shortcutCell(.alternateToggle, shortcuts.alternate.toggle)
+                        ForEach(ShortcutAction.allCases, id: \.self) { action in
+                            GridRow {
+                                Text(action.title)
+                                shortcutCell(action, shortcuts[action])
+                            }
                         }
                     }
+                    Text("长答案显示时才启用滚动键。轻按滚动约四行，长按连续滚动。")
+                        .font(.callout).foregroundStyle(.secondary)
                     if recorder.slot != nil {
                         Text(recorder.hint ?? "按下想使用的组合键，按 Esc 取消录制。")
                             .font(.callout).foregroundStyle(.secondary)
@@ -84,7 +82,7 @@ struct ProviderSettingsView: View {
         .frame(width: 540)
     }
 
-    private func shortcutCell(_ slot: ShortcutRecorder.Slot, _ chord: Binding<KeyChord?>) -> some View {
+    private func shortcutCell(_ slot: ShortcutAction, _ chord: Binding<KeyChord?>) -> some View {
         HStack(spacing: 4) {
             Menu {
                 ForEach(ShortcutModifier.allCases, id: \.self) { modifier in
@@ -103,6 +101,7 @@ struct ProviderSettingsView: View {
                 Text(verbatim: chord.wrappedValue?.title ?? "停用")
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(width: 180)
             Button(recorder.slot == slot ? "取消" : "录制") {
                 if recorder.slot == slot { recorder.stop() }
                 else {
